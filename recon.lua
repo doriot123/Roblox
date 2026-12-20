@@ -15,9 +15,13 @@ local state = {
   hooked = false,
   ignore = false,
   log = {},
-  max = 2000,
+  max = 3000,
   hookMode = nil,
   quiet = false,
+  noise = true,
+  muted = {},
+  lastEntry = nil,
+  lastKey = nil,
   autoPath = nil,
   autoRunning = false,
   seq = 0,
@@ -141,6 +145,29 @@ local function fmtArgs(args)
   return table.concat(parts, ", ")
 end
 
+local NOISE_PATTERNS = {
+  "usergenerated.analytics",
+  "analytics.client",
+  "analyticsservice",
+  ".pingsender",
+  ".performancesender",
+}
+
+local function isNoise(rname)
+  if not state.noise then return false end
+  local low = string.lower(tostring(rname))
+  for _, p in ipairs(NOISE_PATTERNS) do
+    if string.find(low, p, 1, true) then return true end
+  end
+  return false
+end
+
+local function clockText()
+  local ok, t = pcall(os.date, "%H:%M:%S")
+  if ok and type(t) == "string" then return t end
+  return string.format("%.1f", os.clock())
+end
+
 function recon.remotes(pattern)
   local list = collectRemotes()
   local shown = 0
@@ -260,7 +287,18 @@ function recon.hook(on)
   end
 
   local function record(self, method, ...)
+    local rname = fullName(self)
+    if state.muted[rname] or isNoise(rname) then return nil end
     local args = table.pack(...)
+    local base = string.format("%s:%s(%s)", rname, method, fmtArgs(args))
+    local last = state.lastEntry
+    if last and state.lastKey == base and state.log[#state.log] == last and (os.clock() - (last.time or 0)) <= 10 then
+      last.n = (last.n or 1) + 1
+      last.time = os.clock()
+      last.stamp = clockText()
+      state.seq = (state.seq or 0) + 1
+      return last
+    end
     local caller = "?"
     if type(getcallingscript) == "function" then
       local ok, s = pcall(getcallingscript)
@@ -278,10 +316,10 @@ function recon.hook(on)
       end)
       if ok and where then caller = where end
     end
-    local rname = fullName(self)
-    local base = string.format("%s:%s(%s)", rname, method, fmtArgs(args))
     local entry = {
       time = os.clock(),
+      stamp = clockText(),
+      n = 1,
       remote = rname,
       method = method,
       args = args,
@@ -291,9 +329,11 @@ function recon.hook(on)
     }
     state.log[#state.log + 1] = entry
     if #state.log > state.max then table.remove(state.log, 1) end
+    state.lastEntry = entry
+    state.lastKey = base
     state.seq = (state.seq or 0) + 1
     if not state.quiet then
-      pcall(print, string.format("[hook %.2f] %s  <- %s", entry.time, base, caller))
+      pcall(print, string.format("[%s] %s  <- %s", entry.stamp, base, caller))
     end
     return entry
   end
@@ -372,7 +412,8 @@ function recon.logs(n)
     if e.result then
       res = " -> " .. (e.result.n > 0 and fmtArgs(e.result) or "nil")
     end
-    print(string.format("[%d] %.2f %s:%s(%s)%s  <- %s", i, e.time, e.remote, e.method, fmtArgs(e.args), res, e.caller))
+    local cnt = (e.n or 1) > 1 and string.format(" x%d", e.n) or ""
+    print(string.format("[%s] %s:%s(%s)%s%s  <- %s", e.stamp or string.format("%.1f", e.time), e.remote, e.method, fmtArgs(e.args), cnt, res, e.caller))
   end
   print(string.format("[recon] %d entri (menampilkan %d terakhir)", #list, #list - start + 1))
 end
@@ -392,7 +433,7 @@ local function entryLine(e, withCaller)
   if res == "" and e.result then
     res = " -> " .. (e.result.n > 0 and fmtArgs(e.result) or "nil")
   end
-  local line = base .. res
+  local line = base .. ((e.n or 1) > 1 and string.format(" x%d", e.n) or "") .. res
   if withCaller and e.caller and e.caller ~= "?" then
     line = line .. "  <- " .. tostring(e.caller)
   end
@@ -404,7 +445,8 @@ local function formatLog(n, from)
   local start = from or math.max(1, #list - (n or 100) + 1)
   local lines = {}
   for i = start, #list do
-    lines[#lines + 1] = entryLine(list[i], true)
+    local e = list[i]
+    lines[#lines + 1] = (e.stamp and ("[" .. e.stamp .. "] ") or "") .. entryLine(e, true)
   end
   return table.concat(lines, "\n"), #lines
 end
@@ -414,6 +456,60 @@ function recon.quiet(on)
   state.quiet = on and true or false
   print("[recon] print hook: " .. (state.quiet and "off (tetap direkam, panggil recon.export / recon.logs)" or "on"))
   return state.quiet
+end
+
+function recon.noise(on)
+  if on == nil then on = true end
+  state.noise = on and true or false
+  print("[recon] filter noise: " .. (state.noise and "ON (analytics/ping disembunyikan)" or "OFF (semua remote direkam)"))
+  return state.noise
+end
+
+function recon.mute(pattern)
+  if pattern == nil then
+    local n = 0
+    for name in pairs(state.muted) do
+      n = n + 1
+      print("  mute  " .. name)
+    end
+    print("[recon] " .. n .. " remote di-mute")
+    return n
+  end
+  local matches = recon.find(pattern)
+  for _, r in ipairs(matches) do
+    state.muted[fullName(r)] = true
+  end
+  print("[recon] mute " .. #matches .. " remote")
+  return #matches
+end
+
+function recon.unmute()
+  state.muted = {}
+  state.seq = (state.seq or 0) + 1
+  print("[recon] semua mute dihapus")
+end
+
+function recon.stats(n)
+  n = n or 25
+  local counts, order = {}, {}
+  for _, e in ipairs(state.log) do
+    local key = tostring(e.remote) .. ":" .. tostring(e.method)
+    if not counts[key] then
+      counts[key] = 0
+      order[#order + 1] = key
+    end
+    counts[key] = counts[key] + (e.n or 1)
+  end
+  table.sort(order, function(a, b) return counts[a] > counts[b] end)
+  local lines = {}
+  for i = 1, math.min(n, #order) do
+    lines[#lines + 1] = string.format("%5d  %s", counts[order[i]], order[i])
+  end
+  local text = table.concat(lines, "\n")
+  print(text)
+  print("[recon] " .. #order .. " remote unik di buffer")
+  if type(setclipboard) == "function" then pcall(setclipboard, text) end
+  return text
 end
 
 function recon.autosave(path, seconds)
@@ -624,11 +720,12 @@ function recon.ui(on)
     c.Parent = b
     return b
   end
-  local hookBtn = mkBtn("Hook: OFF", 70, 1)
-  local quietBtn = mkBtn("Quiet: OFF", 70, 2)
-  local copyBtn = mkBtn("Copy", 46, 3)
-  local saveBtn = mkBtn("Save", 46, 4)
-  local clearBtn = mkBtn("Clear", 46, 5)
+  local hookBtn = mkBtn("Hook", 58, 1)
+  local noiseBtn = mkBtn("Noise", 58, 2)
+  local quietBtn = mkBtn("Quiet", 52, 3)
+  local copyBtn = mkBtn("Copy", 40, 4)
+  local saveBtn = mkBtn("Save", 40, 5)
+  local clearBtn = mkBtn("Clear", 42, 6)
 
   local filterBox = Instance.new("TextBox")
   filterBox.Position = UDim2.new(0, 6, 0, 68)
@@ -670,7 +767,7 @@ function recon.ui(on)
   detail.TextWrapped = true
   detail.TextEditable = false
   detail.ClearTextOnFocus = false
-  detail.Text = "tap baris = lihat detail + copy 1 entri"
+  detail.Text = "klik baris = detail + copy | klik-kanan = mute remote"
   detail.Parent = win
   local dCorner = Instance.new("UICorner")
   dCorner.CornerRadius = UDim.new(0, 6)
@@ -747,6 +844,20 @@ function recon.ui(on)
         if type(setclipboard) == "function" then copied = pcall(setclipboard, text) end
         detail.Text = text
         toast(copied and "1 entri dicopy" or "detail ditampilkan")
+      end)
+      row.MouseButton2Click:Connect(function()
+        local idx = rowEntry[pos]
+        local e = idx and state.log[idx]
+        if not e then return end
+        local name = e.remote
+        if state.muted[name] then
+          state.muted[name] = nil
+          toast("unmute: " .. name)
+        else
+          state.muted[name] = true
+          toast("mute: " .. name)
+        end
+        state.seq = (state.seq or 0) + 1
       end)
       rows[i] = row
     end
@@ -829,7 +940,7 @@ function recon.ui(on)
         local idx = indices[startAt + j - 1]
         local e = listData[idx]
         rowEntry[j] = idx
-        row.Text = string.format("%d  %s%s", idx, e.base or "", e.resText or "")
+        row.Text = (e.stamp and (e.stamp .. "  ") or "") .. entryLine(e, false)
         row.Visible = true
       else
         rowEntry[j] = nil
@@ -889,6 +1000,9 @@ function recon.ui(on)
     local active = state.hooked and not state.ignore
     recon.hook(not active)
   end)
+  noiseBtn.MouseButton1Click:Connect(function()
+    recon.noise(not state.noise)
+  end)
   quietBtn.MouseButton1Click:Connect(function()
     recon.quiet(not state.quiet)
   end)
@@ -919,10 +1033,14 @@ function recon.ui(on)
       task.wait(0.35)
       if win.Visible then
         local hookOn = state.hooked and not state.ignore
-        titleLabel.Text = string.format("RECON  |  hook %s  |  %d entri", hookOn and "ON" or "OFF", #state.log)
-        hookBtn.Text = hookOn and "Hook: ON" or "Hook: OFF"
+        local mutedCount = 0
+        for _ in pairs(state.muted) do mutedCount = mutedCount + 1 end
+        titleLabel.Text = string.format("RECON | %s | %d entri%s", hookOn and "hook ON" or "hook OFF", #state.log, mutedCount > 0 and string.format(" | mute %d", mutedCount) or "")
+        hookBtn.Text = hookOn and "Hook ON" or "Hook OFF"
         hookBtn.BackgroundColor3 = hookOn and C_ON or C_CTRL
-        quietBtn.Text = state.quiet and "Quiet: ON" or "Quiet: OFF"
+        noiseBtn.Text = state.noise and "Noise ON" or "Noise OFF"
+        noiseBtn.BackgroundColor3 = state.noise and C_ON or C_CTRL
+        quietBtn.Text = state.quiet and "Quiet ON" or "Quiet OFF"
         quietBtn.BackgroundColor3 = state.quiet and C_ON or C_CTRL
         local f = string.lower(filterText)
         local s = state.seq or 0
@@ -1048,6 +1166,10 @@ function recon.help()
   print("  recon.logs([n]) / recon.clear()")
   print("  recon.export([n][, file])    copy log ke clipboard / tulis ke file")
   print("  recon.quiet([true|false])    matikan print per hook biar console nggak kepenuhan")
+  print("  recon.noise([true|false])    sembunyikan remote analytics/ping bawaan game (default ON)")
+  print("  recon.mute([pattern])        mute remote (tanpa argumen: daftar mute)")
+  print("  recon.unmute()               hapus semua mute")
+  print("  recon.stats([n])             remote paling sering dipanggil (top n, copy ke clipboard)")
   print("  recon.autosave([file][,sec]) simpan log ke file otomatis (default recon_log.txt)")
   print("  recon.loadLog([file])        copy isi file log ke clipboard")
   print("  recon.ui([true|false])       panel log in-game (auto-buka; tombol Copy/Save/Clear/Filter)")
