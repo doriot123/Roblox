@@ -356,12 +356,15 @@ function recon.hook(on)
       local results = table.pack(old(self, ...))
       if entry and not state.ignore then
         entry.result = results
-        local rtext = " -> " .. (results.n > 0 and fmtArgs(results) or "nil")
-        entry.resText = rtext
-        entry.search = (entry.search or "") .. string.lower(rtext)
-        state.seq = (state.seq or 0) + 1
-        if not state.quiet then
-          pcall(print, "[hook]" .. rtext)
+        local echo = results.n == 1 and type(results[1]) == "string" and results[1] == entry.remote
+        local rtext = echo and "" or (" -> " .. (results.n > 0 and fmtArgs(results) or "nil"))
+        if rtext ~= "" then
+          entry.resText = rtext
+          entry.search = (entry.search or "") .. string.lower(rtext)
+          state.seq = (state.seq or 0) + 1
+          if not state.quiet then
+            pcall(print, "[hook]" .. rtext)
+          end
         end
       end
       return table.unpack(results, 1, results.n)
@@ -508,6 +511,97 @@ function recon.stats(n)
   local text = table.concat(lines, "\n")
   print(text)
   print("[recon] " .. #order .. " remote unik di buffer")
+  if type(setclipboard) == "function" then pcall(setclipboard, text) end
+  return text
+end
+
+local function collectValues()
+  local out = {}
+  local function add(name, v)
+    if type(v) == "number" then out[name] = v end
+  end
+  local okA, attrs = pcall(function() return LocalPlayer:GetAttributes() end)
+  if okA and type(attrs) == "table" then
+    for k, v in pairs(attrs) do add("attr." .. tostring(k), v) end
+  end
+  local okD, desc = pcall(function() return LocalPlayer:GetDescendants() end)
+  if okD then
+    for _, d in ipairs(desc) do
+      local yes = false
+      pcall(function() yes = d:IsA("ValueBase") end)
+      if yes then
+        local okV, v = pcall(function() return d.Value end)
+        if okV then add(fullName(d), v) end
+      end
+    end
+  end
+  return out
+end
+
+function recon.snap()
+  local vals = collectValues()
+  local keys = {}
+  for k in pairs(vals) do keys[#keys + 1] = k end
+  table.sort(keys)
+  local lines = {}
+  for _, k in ipairs(keys) do
+    lines[#lines + 1] = string.format("%s = %s", k, tostring(vals[k]))
+  end
+  local text = table.concat(lines, "\n")
+  print(text)
+  print("[recon] " .. #keys .. " nilai angka di player")
+  if type(setclipboard) == "function" then pcall(setclipboard, text) end
+  return vals
+end
+
+function recon.probe(name, ...)
+  local matches = recon.find(name)
+  if #matches == 0 then return nil end
+  local remote = matches[1]
+  for _, r in ipairs(matches) do
+    if fullName(r) == name then
+      remote = r
+      break
+    end
+  end
+  local isFn = false
+  pcall(function() isFn = remote:IsA("RemoteFunction") end)
+  local args = table.pack(...)
+  local before = collectValues()
+  local ok, res
+  if isFn then
+    ok, res = pcall(function()
+      return remote:InvokeServer(table.unpack(args, 1, args.n))
+    end)
+  else
+    ok, res = pcall(function()
+      remote:FireServer(table.unpack(args, 1, args.n))
+      return nil
+    end)
+  end
+  task.wait(0.8)
+  local after = collectValues()
+  local keys, seen = {}, {}
+  for k in pairs(before) do
+    if not seen[k] then seen[k] = true; keys[#keys + 1] = k end
+  end
+  for k in pairs(after) do
+    if not seen[k] then seen[k] = true; keys[#keys + 1] = k end
+  end
+  local changes = {}
+  for _, k in ipairs(keys) do
+    local a, b = before[k], after[k]
+    if a ~= b then
+      changes[#changes + 1] = string.format("%s: %s -> %s", k, tostring(a or "-"), tostring(b or "-"))
+    end
+  end
+  local text = table.concat(changes, "\n")
+  print(string.format("[probe] %s  %s", fullName(remote), ok and "ok" or ("ERR " .. tostring(res))))
+  if #changes == 0 then
+    print("[probe] tidak ada nilai angka yang berubah (cek UI/currency manual)")
+  else
+    for _, l in ipairs(changes) do print("  " .. l) end
+  end
   if type(setclipboard) == "function" then pcall(setclipboard, text) end
   return text
 end
@@ -1170,6 +1264,8 @@ function recon.help()
   print("  recon.mute([pattern])        mute remote (tanpa argumen: daftar mute)")
   print("  recon.unmute()               hapus semua mute")
   print("  recon.stats([n])             remote paling sering dipanggil (top n, copy ke clipboard)")
+  print("  recon.snap()                 dump nilai angka di player (leaderstats/atribut)")
+  print("  recon.probe(remote, ...)     fire/invoke lalu print nilai yang berubah")
   print("  recon.autosave([file][,sec]) simpan log ke file otomatis (default recon_log.txt)")
   print("  recon.loadLog([file])        copy isi file log ke clipboard")
   print("  recon.ui([true|false])       panel log in-game (auto-buka; tombol Copy/Save/Clear/Filter)")
